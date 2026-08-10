@@ -496,7 +496,7 @@ def _ledger_sweep(pend: dict) -> None:
         by_src = {(v.get("source_channel"), v.get("source_ts")): v for v in items.values()
                   if v.get("source_channel") and v.get("source_ts")}
         term = ("completed", "reject", "stale", "gone", "retracted", "already_fixed", "unactionable",
-                "expired")
+                "expired", "bundled")
         now = runtime.now_ts()
         for eid, r in ledger.load().items():
             if r.get("owner") != "apply":

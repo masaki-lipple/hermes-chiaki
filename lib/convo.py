@@ -283,6 +283,9 @@ def thread_facts(ch: str, root: str) -> list[str]:
                     facts.append("その後この投稿は誤りとして取り消し注記済み。")
             elif st == "pending":
                 facts.append("対象スレッドへはまだ何も投稿していない（裁定待ち）。")
+            elif st == "bundled":
+                facts.append("この指摘は個別には出さず、まとめ指摘（複数件を1本のテキスト）として送信済み。"
+                             + (f"まとめの投稿: {it.get('bundle_link')}" if it.get("bundle_link") else ""))
             elif st in ("reject", "gone", "already_fixed", "unactionable", "expired"):
                 facts.append(f"この提案は{st}でクローズ済み＝対象スレッドへの投稿はしていない。")
             if st == "completed":

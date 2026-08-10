@@ -78,6 +78,12 @@ check("① found gone noted", "もう存在しない" in facts)
 
 # ── 週次レビュー#1・#4の再発防止（2026-07-24） ──
 check("① thread self URL fact", f"archives/{MGMT}/p9040" in facts and "このスレッド自身のURL" in facts)
+
+runtime.save_json("pending_approvals.json", {"items": {"905.0": {
+    "finding_kind": "typo", "status": "bundled", "source_channel": "CSRC", "source_ts": "5.0",
+    "target_user_id": "U09T44VEZM1", "draft": "x", "bundle_link": "https://lipple.slack.com/archives/C1/p1"}}})
+facts = "\n".join(convo.thread_facts(MGMT, "905.0"))
+check("① bundled fact with link", "まとめ指摘" in facts and "archives/C1/p1" in facts)
 runtime.save_json("task_ledger.json", {"tasks": {
     "CA:1.0": {"task": "コンテンツマーケティング（HR）（2026年07月）", "channel": "CA", "ts": "1.0"},
     "CB:2.0": {"task": "8月号記事流し込み", "channel": "CB", "ts": "2.0"}}})
