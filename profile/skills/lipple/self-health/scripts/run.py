@@ -199,13 +199,21 @@ def _llm_dead(now: float) -> list[str]:
     8/3から3日間、誤字スキャン停止・リマインド/PDCA文面の固定文化に気づけなかった）。
     前営業日9時以降の呼び出しが3回以上あり全て失敗なら警告（理由の本文つき）。"""
     start = _last_workday_9am(now)
-    rows = [r for r in runtime.read_jsonl("llm_usage.jsonl")
-            if float(r.get("ts") or 0) >= start and r.get("fn") in ("haiku", "opus")]
+    usage = [r for r in runtime.read_jsonl("llm_usage.jsonl") if float(r.get("ts") or 0) >= start]
+    warns = []
+    rows = [r for r in usage if r.get("fn") in ("haiku", "opus")]
     if len(rows) >= 3 and all(not r.get("ok") for r in rows):
         note = (rows[-1].get("note") or "不明")[:120]
-        return [f"Anthropic API呼び出しが前営業日から全滅している（{len(rows)}回連続失敗・"
-                f"直近の理由: {note}）。クレジット残高またはAPIキーの確認が必要です"]
-    return []
+        warns.append(f"Anthropic API呼び出しが前営業日から全滅している（{len(rows)}回連続失敗・"
+                     f"直近の理由: {note}）。クレジット残高またはAPIキーの確認が必要です")
+    # GPT経路（ChatGPTサブスク）も同じ基準で監視（2026-10-28 実障害: 提供モデルの入れ替わりで
+    # 9/30から約4週間Haiku代替のまま運転＝この点検の対象外だったため気づけなかった）
+    gp = [r for r in usage if r.get("fn") == "gpt"]
+    if len(gp) >= 3 and all(not r.get("ok") for r in gp):
+        note = (gp[-1].get("note") or "不明")[:120]
+        warns.append(f"GPT経路（ChatGPTサブスク）が前営業日から全滅しておりHaiku代替で運転中"
+                     f"（{len(gp)}回連続失敗・直近の理由: {note}）")
+    return warns
 
 
 def _promises_broken(now: float) -> list[str]:

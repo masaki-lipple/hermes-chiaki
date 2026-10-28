@@ -17,8 +17,71 @@ MODEL_OPUS = "claude-opus-4-8"  # 判断系（同期時のルール分類など�
 # 中枢（会話・振り分け）用＝ChatGPT サブスク経由の GPT（非公式 llm-openai-via-codex・追加課金なし）。
 # 2026-07-02 アカウント切替(m-toda@null.inc・Plus)で gpt-5.5 が開放された（旧 Team アカウントは 5.4 まで）。
 # auth は ~/.codex/auth.json。モデル一覧はアカウント/プランで変わる＝不通時は gpt() が Haiku へ自動退避。
-MODEL_GPT = "openai-codex/gpt-5.5"
-GPT_LABEL = "GPT 5.5"  # 発言末尾のモデル表記用
+# モデル名は固定しない（2026-10-28 実障害: アカウントの提供モデルが入れ替わり、固定していた
+# gpt-5.5が消えて9/30から約4週間Haiku代替のまま運転していた）。優先リストの先頭から「いま提供されて
+# いるもの」を自動で選ぶ。リストのどれも無ければ提供一覧の最新版を選ぶ。解決結果は1日キャッシュ。
+GPT_PREFS = ("gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-5.6-sol")
+GPT_PROVIDER = "openai-codex"
+MODEL_GPT = f"{GPT_PROVIDER}/{GPT_PREFS[0]}"  # 解決前の既定（互換用）
+GPT_LABEL = "GPT 6.1"  # 発言末尾のモデル表記用（実際の値は _gpt_label() が解決結果から作る）
+_GPT_CACHE = "gpt_model.json"
+_GPT_TTL = 24 * 3600
+
+
+def _label_of(model: str) -> str:
+    """openai-codex/gpt-6.1-sol → 「GPT 6.1」（発言末尾の表記・従来の「GPT 5.5」形式を維持）。"""
+    import re as _re
+    m = _re.search(r"gpt-(\d+(?:\.\d+)?)", model or "")
+    return f"GPT {m.group(1)}" if m else "GPT"
+
+
+def _available_gpt_models() -> list:
+    """llm CLI に登録されている openai-codex/* のモデル名（失敗時は空）。"""
+    try:
+        p = subprocess.run([_llm_bin(), "models"], capture_output=True, text=True, timeout=60)
+        out = []
+        for line in (p.stdout or "").splitlines():
+            line = line.strip()
+            if f": {GPT_PROVIDER}/" in line:
+                out.append(line.split(": ", 1)[1].split()[0])
+        return out
+    except Exception:
+        return []
+
+
+def _pick_gpt(available: list) -> str:
+    for name in GPT_PREFS:
+        if f"{GPT_PROVIDER}/{name}" in available:
+            return f"{GPT_PROVIDER}/{name}"
+    import re as _re
+
+    def _ver(m):  # 優先リストに無い新モデル＝最新版を選ぶ（例: gpt-7-sol が出たら自動で追従）
+        v = _re.search(r"gpt-(\d+)(?:\.(\d+))?", m)
+        return (int(v.group(1)), int(v.group(2) or 0)) if v else (0, 0)
+    cands = [m for m in available if "-mini" not in m and "-nano" not in m and "spark" not in m]
+    return max(cands, key=_ver) if cands else ""
+
+
+def _resolve_gpt(force: bool = False) -> str:
+    """いま使うGPTモデル名。キャッシュ（1日）→ 提供一覧から再解決 → 解決不能なら優先リストの先頭。"""
+    try:
+        from lib import runtime
+        st = runtime.load_json(_GPT_CACHE, {})
+        if not force and st.get("model") and time.time() - float(st.get("at") or 0) < _GPT_TTL:
+            return st["model"]
+        picked = _pick_gpt(_available_gpt_models())
+        if picked:
+            if picked != st.get("model"):
+                print(f"[llm] GPTモデルを解決: {st.get('model') or '(なし)'} -> {picked}")
+            runtime.save_json(_GPT_CACHE, {"model": picked, "at": time.time()})
+            return picked
+        return st.get("model") or MODEL_GPT
+    except Exception:
+        return MODEL_GPT
+
+
+def _gpt_label() -> str:
+    return _label_of(_resolve_gpt())
 
 # 「この処理で実際に使ったモデル」の記録（発言末尾の（GPT 5.4）表記用・戸田要望 2026-07-02）。
 # listener はワーカー並列なので threading.local。各ハンドラの処理前に reset_used() すること。
@@ -167,13 +230,36 @@ def _llm_bin() -> str:
 
 
 def _gpt_raw(user: str, system: str, timeout: int) -> str:
-    cmd = [_llm_bin(), "-m", MODEL_GPT, user]
-    if system:
-        cmd += ["-s", system]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    def _run(model: str):
+        cmd = [_llm_bin(), "-m", model, user]
+        if system:
+            cmd += ["-s", system]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+    model = _resolve_gpt()
+    p = _run(model)
+    if p.returncode != 0 and "Unknown model" in (p.stderr or ""):
+        # 提供一覧からモデルが消えた＝キャッシュを捨てて再解決し、別モデルなら1回だけ再試行
+        alt = _resolve_gpt(force=True)
+        if alt != model:
+            p = _run(alt)
     if p.returncode != 0:
         raise RuntimeError(f"gpt rc={p.returncode}: {(p.stderr or '').strip()[:200]}")
     return (p.stdout or "").strip()
+
+
+def _fallback_reason(err: str) -> str:
+    """GPT経路の失敗理由を、推測ではなく実際のエラーから分類して書く（2026-10-28: 旧文面は常に
+    「認証期限切れの可能性」と書いていたが、実際の原因はモデル名の消滅だった）。"""
+    e = err or ""
+    if "Unknown model" in e:
+        return ("使用中のモデルがChatGPTアカウントの提供一覧から消えており、自動での切り替えにも"
+                "失敗しました。lib/llm.pyのGPT_PREFSの見直しが必要です。")
+    if any(k in e.lower() for k in ("401", "unauthorized", "login", "token", "auth")):
+        return "認証（codex login）の期限切れが原因のようです。VPSで再ログインが必要です。"
+    if any(k in e.lower() for k in ("429", "rate limit", "usage limit")):
+        return "ChatGPTプランの利用上限に達しているようです。時間をおいて自動で戻ります。"
+    return f"エラーの内容: {e[:120]}"
 
 
 def _note_gpt_fallback(err: str) -> None:
@@ -187,28 +273,30 @@ def _note_gpt_fallback(err: str) -> None:
             return
         runtime.save_json("gpt_fallback_notice.json", {"date": today, "err": err[:200]})
         source.post_message(runtime.CH_CHIAKI_MGMT,
-                            f"<@{runtime.CHIAKI_SELF}>\n報告：GPTルートの不調\n\n"
+                            f"<@{runtime.TODA}>\n報告：GPTルートの不調\n\n"
                             "ChatGPTサブスク経由のGPT呼び出しが失敗したため、本日はHaikuで代替しています。"
-                            "認証(codex login)の期限切れの可能性があります。")
+                            + _fallback_reason(err))
     except Exception:
         pass
 
 
 def gpt(user: str, system: str | None = None, max_tokens: int = 450, timeout: int = 90) -> str:
-    """中枢（会話・振り分け）用。ChatGPT サブスク経由の GPT-5.4 を叩き、失敗時は Haiku へ自動フォールバック
+    """中枢（会話・振り分け）用。ChatGPT サブスク経由の GPT（モデルは _resolve_gpt が自動解決）を叩き、失敗時は Haiku へ自動フォールバック
     （高額側でなく安価側への退避＝コスト方針と整合）＋日1回 #8902 に控え。呼び側の扱いは haiku() と同じ。"""
     sys_prompt = system if system is not None else _chiaki_system()
     t0 = time.time()
     try:
         out = _gpt_raw(user, sys_prompt, timeout)
         if out:
-            _mark(GPT_LABEL)
-            _track("gpt", GPT_LABEL, t0, True, len(user) + len(sys_prompt), len(out))
+            label = _gpt_label()
+            _mark(label)
+            _track("gpt", label, t0, True, len(user) + len(sys_prompt), len(out))
             return out
         raise RuntimeError("gpt empty response")
     except Exception as e:
         print(f"[llm] gpt failed -> haiku fallback: {type(e).__name__}: {e}")
-        _track("gpt", GPT_LABEL, t0, False, len(user) + len(sys_prompt), 0, f"{type(e).__name__}: {e}"[:150])
+        _track("gpt", _gpt_label(), t0, False, len(user) + len(sys_prompt), 0,
+               f"{type(e).__name__}: {e}"[:150])
         _note_gpt_fallback(str(e))
         t1 = time.time()
         out = _call(MODEL_HAIKU, user, sys_prompt, max_tokens)

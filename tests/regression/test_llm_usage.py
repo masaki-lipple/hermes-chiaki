@@ -16,6 +16,7 @@ os.environ["HERMES_LIB"] = REPO
 sys.path.insert(0, REPO)
 
 from lib import llm, runtime, source  # noqa: E402  # 本物のllm（フェイク登録はしない）
+llm._available_gpt_models = lambda: []  # モデル自動解決をテスト内で閉じる（llm CLI不要）
 
 ok = 0
 def check(name, cond):
@@ -79,7 +80,7 @@ runtime.append_jsonl("llm_usage.jsonl", {"ts": now - 30 * 86400, "caller": "old"
                                          "model": "GPT 5.5", "ok": True, "ms": 100, "in": 10, "out": 5})
 text = g["summarize"](7)
 check("summary counts window only", "全5回" in text and "old×" not in text)
-check("summary groups caller×model", "test_llm_usage×GPT 5.5" in text
+check("summary groups caller×model", f"test_llm_usage×{llm._gpt_label()}" in text
       and "test_llm_usage×Haiku 4.5" in text)
 check("summary notes failures", "失敗" in text)
 check("summary cost note", "サブスク内" in text and "API課金" in text)
