@@ -20,10 +20,9 @@ sys.path.insert(0, os.environ.get("HERMES_LIB") or str(Path(__file__).resolve().
 from lib import ledger, observe, runtime, source  # noqa: E402
 
 TEAM = "lipple"  # Slack ワークスペース subdomain（permalink 用）
-GO_EXACT = {"go", "ok", "おk", "おけ", "ｏｋ", "ゴー", "承認", "いいね", "了解", "りょうかい", "よし"}
+GO_EXACT = runtime.RULING_GO  # 裁定語の正本はruntime（intake・listenerと共有）
 # 却下＝却下語が文の主旨のときだけ（編集指示の中の部分一致で無音却下しない＝無音失敗禁止）。
-REJECT_EXACT = {"却下", "却下で", "却下します", "ng", "見送り", "見送る", "見送ります", "見送りで",
-                "ボツ", "ボツで", "なしで", "不要", "スルー", "スルーで", "やめて", "流して"}
+REJECT_EXACT = runtime.RULING_REJECT
 _REJECT_SUFFIX = ("却下で", "なしで", "見送りで", "見送りです", "スルーで", "ボツで",
                   "は却下", "は見送り", "は不要")
 _EDIT_VERB_RE = re.compile(r"足して|書い|直して|削って|消して|短く|長く|丁寧|強め|弱め|"
@@ -65,15 +64,18 @@ def _permalink(ch: str, ts: str, parent: str) -> str:
 
 def _classify(text: str):
     """(verdict, payload)。verdict ∈ reject | go | interpret | skip。"""
+    text = runtime.strip_client_signature(text or "")  # 送信アプリの自動署名（*Sent using* 〜）を外す
     t = _norm(text)
     if not t:
         return ("skip", "")
     core = re.sub(r"[\s。、!！.．…~〜ｗw笑👍🙆\U0001F300-\U0001FAFF]+", "", t)
-    if core in GO_EXACT:
+    base = runtime.ruling_core(text)  # 「GOでお願いします」「OKです」→「go」「ok」（2026-12-16 実例）
+    if core in GO_EXACT or base in GO_EXACT:
         return ("go", "")
     # 却下は『却下語が文の主旨（=core が却下語そのもの/末尾が却下語）かつ編集動詞を含まない』ときだけ。
     # 『一文足して』『やめ時の表現を直して』等の編集指示を部分一致で無音却下しない。
-    if (core in REJECT_EXACT or core.endswith(_REJECT_SUFFIX)) and not _EDIT_VERB_RE.search(t):
+    if ((core in REJECT_EXACT or base in REJECT_EXACT or core.endswith(_REJECT_SUFFIX))
+            and not _EDIT_VERB_RE.search(t)):
         return ("reject", "")
     if core in ACK_EXACT:
         return ("skip", "")  # お礼・相づち＝指示ではない（interpret誤実行の防止）

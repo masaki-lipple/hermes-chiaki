@@ -617,8 +617,11 @@ _RULING_WORDS = _GO | {"go!", "却下", "やめ", "なしで", "見送り", "ボ
 
 
 def _is_bare_ruling(text: str) -> bool:
-    """メンションを除いた本文が裁定語（GO/OK/却下…）だけか＝apply-ruling が処理する発話。"""
-    t = re.sub(r"<@U[A-Z0-9]+>", "", text or "").strip(" 　。、！!.?？\n\r\t")
+    """メンションを除いた本文が裁定語（GO/OK/却下…）だけか＝apply-ruling が処理する発話。
+    丁寧な言い回し（GOでお願いします等）と送信アプリの署名はruntime.ruling_coreで吸収（2026-12-16）。"""
+    if runtime.ruling_core(text) in (runtime.RULING_GO | runtime.RULING_REJECT):
+        return True
+    t = re.sub(r"<@U[A-Z0-9]+>", "", runtime.strip_client_signature(text or "")).strip(" 　。、！!.?？\n\r\t")
     if not t:
         return False
     tokens = [x for x in re.split(r"[、。！!\?？\s　]+", t) if x]
@@ -639,7 +642,7 @@ def _is_ruling_message(text: str) -> bool:
     """apply-ruling が処理する発話か＝裸の裁定語 または 理由付き却下（「却下。これは本当の人物名。」）。
     2026-07-23 戸田「（却下+理由は）次回指摘しないようにする仕組みをつくる」＝applyが却下として裁定し
     理由を学習する。従来は会話扱いで item が pending のまま残っていた（7/20実例=5日間放置）。"""
-    t = re.sub(r"<@U[A-Z0-9]+>", "", text or "").strip()
+    t = re.sub(r"<@U[A-Z0-9]+>", "", runtime.strip_client_signature(text or "")).strip()
     return _is_bare_ruling(text) or bool(_REJECT_LEAD_RE.match(t))
 
 

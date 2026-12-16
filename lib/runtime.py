@@ -183,6 +183,44 @@ _MODEL_TAG_TAIL = re.compile(rf"[ \t　]*{_MODEL_TAG.pattern}[ \t　]*$")
 _URL_LINE = re.compile(r"^<?https?://")
 
 
+# 送信アプリが本文末尾に自動で付ける署名（2026-12-16 実例:「GOでお願いします。 *Sent using* Grok Build」が
+# 裁定語と認識されず、GOが会話扱いになった）。末尾にあるものだけ外す＝本文中の言及は残す。
+_CLIENT_SIG_RE = re.compile(
+    r"[\s　]*(?:\*?\s*Sent\s+(?:using|from|via)\s*\*?[^\n]*|(?:iPhone|Android|iPad)から送信)[\s　]*$",
+    re.I)
+# 裁定語の後ろに付く丁寧な言い回し（長い順＝食べ残し防止）
+_POLITE_TAILS = ("でお願いします", "でおねがいします", "でお願いいたします", "でお願い", "お願いします",
+                 "おねがいします", "お願いいたします", "で大丈夫です", "で大丈夫", "でokです", "でok",
+                 "でいいです", "でいいよ", "でいい", "でしたら", "です", "で")
+
+
+# 裁定語の正本（apply-ruling・intake・listenerが共有＝経路で判定がずれない）
+RULING_GO = frozenset({"go", "ok", "おk", "おけ", "ｏｋ", "ゴー", "承認", "いいね", "了解", "りょうかい", "よし"})
+RULING_REJECT = frozenset({"却下", "却下で", "却下します", "ng", "見送り", "見送る", "見送ります", "見送りで",
+                           "ボツ", "ボツで", "なしで", "不要", "スルー", "スルーで", "やめて", "流して"})
+
+
+def strip_client_signature(text: str) -> str:
+    prev = None
+    t = text or ""
+    while prev != t:
+        prev, t = t, _CLIENT_SIG_RE.sub("", t)
+    return t
+
+
+def ruling_core(text: str) -> str:
+    """裁定判定用の正規化: メンション・送信アプリの署名・空白・句読点・記号を除いて小文字化し、
+    末尾の丁寧な言い回し（でお願いします等）を1つ外した「核」を返す。apply-ruling・intake・listenerの
+    判定はすべてこれを通す＝経路によって「GOかどうか」の結論が変わらない（2026-12-16）。"""
+    z2h = str.maketrans("ＧＯＫＮ０１２３４５６７８９", "GOKN0123456789")
+    t = re.sub(r"<@U[A-Z0-9]+>", "", strip_client_signature(text or "")).translate(z2h).lower()
+    core = re.sub(r"[\s　。、!！.．…~〜?？*＊_ｗw笑👍🙆\U0001F300-\U0001FAFF]+", "", t)
+    for tail in _POLITE_TAILS:
+        if core.endswith(tail) and len(core) > len(tail):
+            return core[:-len(tail)]
+    return core
+
+
 def ensure_punct(text: str) -> str:
     """各文末に句読点「。」を確実に付ける（メンション/チャンネル単独行・コードブロック内・空行は除外）。"""
     out, in_code = [], False

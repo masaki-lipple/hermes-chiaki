@@ -194,6 +194,27 @@ def _ruling_swallowed(now: float) -> list[str]:
 _PENDING_WARNED: list = []  # 警告の記録は#8902への投稿成立後（先書きは投稿失敗で警告が永久消失する）
 
 
+def _listener_deaf(now: float) -> list[str]:
+    """プロセスは生きているのに受信していないlistener（ゾンビ接続）の検知（2026-12-16 実障害:
+    12/7の再起動後9日間イベント0件・即時応答が全滅していたが、_listener_aliveはプロセスの有無しか
+    見ないため点検に出なかった）。①受信ハートビートが前営業日9時より古い ②前営業日以降の戸田さんの
+    発話が定期走査でしか拾われていない（listener由来の受信記録が0件）のどちらかで警告する。"""
+    from lib import ledger
+    start = _last_workday_9am(now)
+    warns = []
+    hb = float(runtime.load_json("listener_heartbeat.json", {}).get("at") or 0)
+    if hb and hb < start:
+        when = dt.datetime.fromtimestamp(hb, JST).strftime("%m-%d %H:%M")
+        warns.append(f"listenerがイベントを受信していない（最後の受信={when}）。"
+                     "プロセスは動いていても接続が死んでいる可能性があります")
+    rows = [r for r in ledger.load().values()
+            if r.get("actor") == runtime.TODA and float(r.get("at") or 0) >= start]
+    if not warns and len(rows) >= 2 and not any(r.get("source") == "listener" for r in rows):
+        warns.append(f"前営業日以降の戸田さんの発話{len(rows)}件がすべて定期走査でしか拾われておらず、"
+                     "listener（即時応答）経由の受信が0件です")
+    return warns
+
+
 def _llm_dead(now: float) -> list[str]:
     """Anthropic API（Haiku/Opus＝課金側）の全滅検知（2026-08-06 実障害: クレジット残高切れで
     8/3から3日間、誤字スキャン停止・リマインド/PDCA文面の固定文化に気づけなかった）。
@@ -257,6 +278,7 @@ def main() -> None:
     warns += _ruling_swallowed(now)
     warns += _promises_broken(now)
     warns += _llm_dead(now)
+    warns += _listener_deaf(now)
     runtime.save_json(STATE, st)
     if not warns:
         print("[self-health] ok")

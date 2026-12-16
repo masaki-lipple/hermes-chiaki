@@ -18,6 +18,40 @@ from lib import ledger, runtime  # noqa: E402
 LOCK_PATH = "/tmp/chiaki_apply.lock"  # crontab の flock と共有
 
 
+import datetime as _dt
+import time as _time
+
+# 受信のハートビートと見張り（2026-12-16 実障害: 12/7のVPS再起動後、プロセスは生きて「接続済み」なのに
+# 9日間イベントを1件も受け取っていなかった＝即時応答が全滅し、定期走査（9〜19時・5分毎）だけで動いていた。
+# self-healthはプロセスの生死しか見ておらず検知できなかった）
+_LAST_EVENT = {"at": _time.time(), "written": 0.0}
+_DEAF_SEC = 2 * 3600  # 平日の営業時間にこの間なにも受信しなければ接続死とみなす
+
+
+def _beat() -> None:
+    now = _time.time()
+    _LAST_EVENT["at"] = now
+    if now - _LAST_EVENT["written"] > 60:  # 書き込みは1分に1回まで
+        _LAST_EVENT["written"] = now
+        try:
+            runtime.save_json("listener_heartbeat.json", {"at": now})
+        except Exception:
+            pass
+
+
+def _watchdog() -> None:
+    """平日9〜19時（JST）に_DEAF_SEC以上なにも受信しなければプロセスを終了し、systemd（Restart=always）に
+    新しい接続で起こし直してもらう。参加チャンネルは20以上あり、営業時間に2時間無音は通常ありえない。"""
+    jst = _dt.timezone(_dt.timedelta(hours=9))
+    while True:
+        _time.sleep(300)
+        d = _dt.datetime.now(jst)
+        if d.weekday() < 5 and 9 <= d.hour < 19 and _time.time() - _LAST_EVENT["at"] > _DEAF_SEC:
+            print(f"[listener] {int((_time.time() - _LAST_EVENT['at']) / 60)}分間なにも受信していない"
+                  "＝接続死とみなして再起動する", flush=True)
+            os._exit(1)
+
+
 def _mentions_only_others(text: str) -> bool:
     """@メンションがあり、そのどれもChiaki AI宛でない＝他メンバー宛の会話（2026-08-07 戸田
     「Yu MatsunagaへのメンションをなぜかChiaki AIが返してくる」＝会話発のCodex登録スレッドが
@@ -153,6 +187,7 @@ def main():
             c.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
         except Exception:
             pass
+        _beat()  # 何であれ受信した＝接続は生きている
         if req.type != "events_api":
             return
         ev = (req.payload or {}).get("event", {}) or {}
@@ -237,6 +272,8 @@ def main():
 
     client.socket_mode_request_listeners.append(handle)
     client.connect()
+    _beat()
+    threading.Thread(target=_watchdog, daemon=True).start()
     print("[listener] connected (Socket Mode: apply-ruling裁定/完了 ＋ chiaki-intake即時)", flush=True)
     threading.Event().wait()
 
