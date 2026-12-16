@@ -52,6 +52,17 @@ def _watchdog() -> None:
             os._exit(1)
 
 
+def _accept_event(ev: dict) -> bool:
+    """入口の絞り込み: 人の通常投稿（message/app_mention・subtype無し）だけを後段へ通す。
+    bot_idがあっても戸田さん本人の投稿は通す（2026-12-16: Grok Build等のアプリが戸田さんの代わりに
+    送る投稿＝user=戸田・app_id付き。アプリ経由でbot_idが付く場合に黙殺されないように）。"""
+    if ev.get("type") not in ("message", "app_mention") or ev.get("subtype"):
+        return False
+    if ev.get("bot_id") and ev.get("user") != runtime.TODA:
+        return False
+    return ev.get("user") != runtime.CHIAKI_SELF
+
+
 def _mentions_only_others(text: str) -> bool:
     """@メンションがあり、そのどれもChiaki AI宛でない＝他メンバー宛の会話（2026-08-07 戸田
     「Yu MatsunagaへのメンションをなぜかChiaki AIが返してくる」＝会話発のCodex登録スレッドが
@@ -171,10 +182,33 @@ def _dup(key: str) -> bool:
         return False
 
 
+def _settle_after_boot(min_uptime: float = 120.0) -> None:
+    """OS起動直後はネットワークが落ち着く前に接続してしまう（2026-12-07: 起動9秒後に接続→最初の
+    ping応答を受ける前に接続が死に、slack_sdkの「無応答なら再接続」判定は一度も応答を受けていない接続には
+    効かないため、9日間ゾンビ化した）。起動から2分経つまで待ってから接続する。"""
+    try:
+        up = float(open("/proc/uptime").read().split()[0])
+        if up < min_uptime:
+            print(f"[listener] OS起動から{int(up)}秒＝ネットワークの安定を待って接続", flush=True)
+            _time.sleep(min_uptime - up)
+    except Exception:
+        pass
+
+
 def main():
+    import logging
     from slack_sdk.socket_mode import SocketModeClient
     from slack_sdk.socket_mode.response import SocketModeResponse
     from slack_sdk.web import WebClient
+
+    # 接続の張り直し・切断をjournalに残す（従来はINFOが捨てられ、何が起きたか後から追えなかった）
+    sm_log = logging.getLogger("slack_sdk.socket_mode")
+    sm_log.setLevel(logging.INFO)
+    if not sm_log.handlers:
+        h = logging.StreamHandler(sys.stdout)
+        h.setFormatter(logging.Formatter("[socket-mode] %(levelname)s %(message)s"))
+        sm_log.addHandler(h)
+    _settle_after_boot()
 
     client = SocketModeClient(
         app_token=os.environ["SLACK_APP_TOKEN"],
@@ -192,10 +226,12 @@ def main():
             return
         ev = (req.payload or {}).get("event", {}) or {}
         etype = ev.get("type")
-        if etype not in ("message", "app_mention") or ev.get("subtype") or ev.get("bot_id"):
+        if not _accept_event(ev):
             return
-        if ev.get("user") == runtime.CHIAKI_SELF:
-            return
+        if ev.get("user") == runtime.TODA:
+            # 戸田さんの投稿は受信のたびに1行記録（どのアプリ経由か＝即時応答の届き方を後から確認できる）
+            print(f"[listener] recv toda {etype} ch={ev.get('channel')} ts={ev.get('ts')} "
+                  f"app={ev.get('app_id') or '-'} bot={ev.get('bot_id') or '-'}", flush=True)
         ch, tts, user = ev.get("channel"), ev.get("thread_ts"), ev.get("user")
         # 戸田→他メンバー宛のみ（@松永等・Chiaki宛なし）の発話には全経路で応答しない
         # （2026-08-07 戸田「また干渉してくる」＝Codex経路は塞いだが、同スレッドに確認ターンが

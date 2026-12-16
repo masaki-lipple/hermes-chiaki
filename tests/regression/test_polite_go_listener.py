@@ -121,4 +121,31 @@ runtime.append_jsonl("exec_ledger.jsonl", {"id": "C1:9.0", "at": start + 7200, "
                                            "source": "listener", "owner": "intake", "status": "received"})
 check("self-health: listener receiving -> no warn", gh["_listener_deaf"](now) == [])
 
+# ── listener: Grok Build等アプリ経由の戸田さんの投稿を通す／起動直後は待ってから接続（2026-12-16） ──
+acc = "def _accept_event" + src.split("def _accept_event", 1)[1].split("def _mentions_only_others")[0]
+ns_acc = {"runtime": runtime}
+exec(acc, ns_acc)
+passes = ns_acc["_accept_event"]
+GROK = {"type": "app_mention", "user": runtime.TODA, "app_id": "A08SKDT6QUW", "channel": "C1", "ts": "1.0",
+        "text": REAL_GO}
+check("listener: Grok Build mention from toda passes", passes(GROK))
+check("listener: toda via app with bot_id still passes", passes({**GROK, "bot_id": "B999"}))
+check("listener: other bot is dropped", not passes({**GROK, "user": "U0BOTXXXX", "bot_id": "B999"}))
+check("listener: self is dropped", not passes({**GROK, "user": runtime.CHIAKI_SELF}))
+check("listener: subtype is dropped", not passes({**GROK, "subtype": "message_changed"}))
+
+settle = "def _settle_after_boot" + src.split("def _settle_after_boot", 1)[1].split("def main")[0]
+slept = []
+import io as _io
+ns3 = {"_time": types.SimpleNamespace(sleep=lambda s: slept.append(s)),
+       "open": lambda *a, **k: _io.StringIO("30.5 100.0")}
+exec(settle, ns3)
+ns3["_settle_after_boot"]()
+check("listener: waits after fresh boot", slept and 89 <= slept[0] <= 90)
+slept.clear()
+ns3["open"] = lambda *a, **k: _io.StringIO("86400.0 100.0")
+ns3["_settle_after_boot"]()
+check("listener: no wait when booted long ago", not slept)
+check("listener: socket-mode reconnect logs go to journal", 'getLogger("slack_sdk.socket_mode")' in src)
+
 print(f"\n{ok} checks passed")
