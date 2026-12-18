@@ -202,16 +202,32 @@ def _listener_deaf(now: float) -> list[str]:
     from lib import ledger
     start = _last_workday_9am(now)
     warns = []
-    hb = float(runtime.load_json("listener_heartbeat.json", {}).get("at") or 0)
+    hbj = runtime.load_json("listener_heartbeat.json", {})
+    hb = float(hbj.get("at") or 0)
     if hb and hb < start:
         when = dt.datetime.fromtimestamp(hb, JST).strftime("%m-%d %H:%M")
         warns.append(f"listenerがイベントを受信していない（最後の受信={when}）。"
                      "プロセスは動いていても接続が死んでいる可能性があります")
-    rows = [r for r in ledger.load().values()
-            if r.get("actor") == runtime.TODA and float(r.get("at") or 0) >= start]
+    # ②は「発話の投稿時刻」で数え、listenerの今の起動より前の発話は除く（2026-12-17 誤警告: 台帳の
+    # 最終更新時刻で数えたため、修正前の停止期間の発話2件を修正後に処理した分が引っかかった）
+    since = max(start, float(hbj.get("started") or 0) + 60)
+    rows = []
+    for r in ledger.load().values():
+        try:
+            posted = float(r.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if r.get("actor") == runtime.TODA and posted >= since:
+            rows.append(r)
     if not warns and len(rows) >= 2 and not any(r.get("source") == "listener" for r in rows):
         warns.append(f"前営業日以降の戸田さんの発話{len(rows)}件がすべて定期走査でしか拾われておらず、"
                      "listener（即時応答）経由の受信が0件です")
+    # 接続の空回り・接続死によるlistenerの自動再起動の回数（2026-12-18: 毎日04:2x頃に空回りが起きていた）。
+    # 自動で直っていても、1日に何度も起きているなら原因の調査が要る
+    restarts = [r for r in runtime.read_jsonl("listener_restarts.jsonl") if float(r.get("at") or 0) >= start]
+    if len(restarts) >= 10:
+        warns.append(f"listenerが前営業日以降{len(restarts)}回自動で再起動している"
+                     f"（直近の理由: {restarts[-1].get('reason', '不明')}）。接続が安定していない可能性があります")
     return warns
 
 

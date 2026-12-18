@@ -91,8 +91,9 @@ check("intake: polite reject is a ruling message", g["_is_ruling_message"]("<@U0
 # ── listener: 受信ハートビート ──
 L = f"{REPO}/profile/skills/lipple/event-listener/scripts/run.py"
 src = open(L).read()
-block = "_LAST_EVENT = " + src.split("_LAST_EVENT = ", 1)[1].split("def _watchdog")[0]
-ns = {"runtime": runtime, "_time": __import__("time"), "_dt": __import__("datetime")}
+block = "_STARTED = " + src.split("_STARTED = ", 1)[1].split("def _watchdog")[0]
+ns = {"runtime": runtime, "_time": __import__("time"), "_dt": __import__("datetime"),
+      "_logging": __import__("logging"), "os": __import__("os")}
 exec(block, ns)
 ns["_LAST_EVENT"]["written"] = 0.0
 ns["_beat"]()
@@ -110,16 +111,64 @@ start = gh["_last_workday_9am"](now)
 runtime.save_json("listener_heartbeat.json", {"at": start - 9 * 86400})
 w = gh["_listener_deaf"](now)
 check("self-health: stale heartbeat warned", len(w) == 1 and "受信していない" in w[0])
-runtime.save_json("listener_heartbeat.json", {"at": now})
+runtime.save_json("listener_heartbeat.json", {"at": now, "started": start - 86400})
 (SCRATCH / "state" / "exec_ledger.jsonl").unlink(missing_ok=True)
-for i in range(3):  # 戸田さんの発話が定期走査だけで拾われている
-    runtime.append_jsonl("exec_ledger.jsonl", {"id": f"C1:{i}.0", "at": start + 3600 + i, "actor": runtime.TODA,
-                                               "owner": "intake", "status": "handled"})
+for i in range(3):  # 戸田さんの発話が定期走査だけで拾われている（tsは投稿時刻）
+    t = start + 3600 + i
+    runtime.append_jsonl("exec_ledger.jsonl", {"id": f"C1:{t}", "ts": f"{t:.6f}", "at": t + 300,
+                                               "actor": runtime.TODA, "owner": "intake", "status": "handled"})
 w = gh["_listener_deaf"](now)
 check("self-health: scan-only pickup warned", len(w) == 1 and "0件" in w[0])
-runtime.append_jsonl("exec_ledger.jsonl", {"id": "C1:9.0", "at": start + 7200, "actor": runtime.TODA,
+t = start + 7200
+runtime.append_jsonl("exec_ledger.jsonl", {"id": f"C1:{t}", "ts": f"{t:.6f}", "at": t, "actor": runtime.TODA,
                                            "source": "listener", "owner": "intake", "status": "received"})
 check("self-health: listener receiving -> no warn", gh["_listener_deaf"](now) == [])
+
+# 12/17の誤警告の再現: 修正前（listener起動より前）に投稿された発話を、修正後に処理した分は数えない
+(SCRATCH / "state" / "exec_ledger.jsonl").unlink(missing_ok=True)
+restart_at = start + 3 * 3600
+runtime.save_json("listener_heartbeat.json", {"at": now, "started": restart_at})
+for i, posted in enumerate((start - 30000, start + 3600)):  # 前日深夜のGO・修正前の質問
+    runtime.append_jsonl("exec_ledger.jsonl", {"id": f"C2:{posted}", "ts": f"{posted:.6f}",
+                                               "at": restart_at + 600 + i, "actor": runtime.TODA,
+                                               "owner": "intake", "status": "handled"})
+check("self-health: pre-restart messages not counted (12/17 false alarm)", gh["_listener_deaf"](now) == [])
+
+# 自動再起動が多すぎる日は警告
+(SCRATCH / "state" / "listener_restarts.jsonl").unlink(missing_ok=True)
+for i in range(10):
+    runtime.append_jsonl("listener_restarts.jsonl", {"at": start + 60 * i, "reason": "空回り"})
+w = gh["_listener_deaf"](now)
+check("self-health: many auto-restarts warned", len(w) == 1 and "10回自動で再起動" in w[0])
+(SCRATCH / "state" / "listener_restarts.jsonl").unlink()
+
+# ── listener: 再接続の空回りを検知して再起動（2026-12-18: 毎日04:2x頃から約5秒おきに数千回） ──
+storm_src = "_STARTED = " + src.split("_STARTED = ", 1)[1].split("def _watchdog")[0]
+exited = []
+ns_st = {"runtime": runtime, "_time": __import__("time"), "_dt": __import__("datetime"),
+         "_logging": __import__("logging"),
+         "os": types.SimpleNamespace(_exit=lambda code: exited.append(code))}
+exec(storm_src, ns_st)
+clock = [1000.0]
+ns_st["_time"] = types.SimpleNamespace(time=lambda: clock[0], sleep=lambda s: None)
+for _ in range(5):  # 数時間おきの正常な張り替え＝再起動しない
+    clock[0] += 3 * 3600
+    ns_st["_note_session"]()
+check("listener: normal periodic reconnects do not restart", not exited)
+for _ in range(6):  # 5.6秒おきに張り直し＝空回り
+    clock[0] += 5.6
+    ns_st["_note_session"]()
+check("listener: reconnect storm triggers restart", exited and exited[0] == 1)
+rs = runtime.read_jsonl("listener_restarts.jsonl")
+check("listener: restart reason recorded", rs and "空回り" in rs[-1]["reason"])
+import logging as _lg
+exited.clear(); ns_st["_SESSIONS"].clear()
+hdl = ns_st["_SessionCounter"]()
+for _ in range(6):
+    clock[0] += 5
+    hdl.emit(_lg.LogRecord("slack_sdk.socket_mode", _lg.INFO, "", 0,
+                           "A new session has been established (session id: x)", None, None))
+check("listener: counts sessions from slack_sdk log records", exited and exited[0] == 1)
 
 # ── listener: Grok Build等アプリ経由の戸田さんの投稿を通す／起動直後は待ってから接続（2026-12-16） ──
 acc = "def _accept_event" + src.split("def _accept_event", 1)[1].split("def _mentions_only_others")[0]

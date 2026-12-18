@@ -19,13 +19,31 @@ LOCK_PATH = "/tmp/chiaki_apply.lock"  # crontab の flock と共有
 
 
 import datetime as _dt
+import logging as _logging
 import time as _time
 
 # 受信のハートビートと見張り（2026-12-16 実障害: 12/7のVPS再起動後、プロセスは生きて「接続済み」なのに
 # 9日間イベントを1件も受け取っていなかった＝即時応答が全滅し、定期走査（9〜19時・5分毎）だけで動いていた。
 # self-healthはプロセスの生死しか見ておらず検知できなかった）
-_LAST_EVENT = {"at": _time.time(), "written": 0.0}
+_STARTED = _time.time()
+_LAST_EVENT = {"at": _STARTED, "written": 0.0}
 _DEAF_SEC = 2 * 3600  # 平日の営業時間にこの間なにも受信しなければ接続死とみなす
+# 再接続の空回り（2026-12-18 判明: 毎日04:2x頃から「接続→5秒で切断→再接続」を約5秒おきに数千回繰り返し、
+# その間ほぼ受信できていなかった。プロセスを起動し直すと即正常に戻る）＝この回数以上を窓内で見たら再起動
+_STORM_COUNT = 6
+_STORM_WINDOW = 120.0
+_SESSIONS: list = []
+
+
+def _restart(reason: str) -> None:
+    """プロセスを終了してsystemd（Restart=always）に新しい接続で起こし直してもらう。理由は記録に残す
+    （self-healthが1日の再起動回数を見る）。"""
+    print(f"[listener] {reason}＝再起動する", flush=True)
+    try:
+        runtime.append_jsonl("listener_restarts.jsonl", {"at": _time.time(), "reason": reason})
+    except Exception:
+        pass
+    os._exit(1)
 
 
 def _beat() -> None:
@@ -34,7 +52,28 @@ def _beat() -> None:
     if now - _LAST_EVENT["written"] > 60:  # 書き込みは1分に1回まで
         _LAST_EVENT["written"] = now
         try:
-            runtime.save_json("listener_heartbeat.json", {"at": now})
+            runtime.save_json("listener_heartbeat.json", {"at": now, "started": _STARTED})
+        except Exception:
+            pass
+
+
+def _note_session() -> None:
+    """slack_sdkが新しい接続を張るたびに呼ばれる。短時間に何度も張り直していたら空回り＝再起動。"""
+    now = _time.time()
+    _SESSIONS.append(now)
+    while _SESSIONS and now - _SESSIONS[0] > _STORM_WINDOW:
+        _SESSIONS.pop(0)
+    if len(_SESSIONS) >= _STORM_COUNT:
+        _restart(f"{int(_STORM_WINDOW)}秒間に{len(_SESSIONS)}回の接続の張り直し（空回り）")
+
+
+class _SessionCounter(_logging.Handler):
+    """slack_sdk.socket_modeのログから「新しい接続が確立した」を数える（ライブラリ本体には手を入れない）。"""
+
+    def emit(self, record) -> None:
+        try:
+            if "A new session has been established" in record.getMessage():
+                _note_session()
         except Exception:
             pass
 
@@ -47,9 +86,7 @@ def _watchdog() -> None:
         _time.sleep(300)
         d = _dt.datetime.now(jst)
         if d.weekday() < 5 and 9 <= d.hour < 19 and _time.time() - _LAST_EVENT["at"] > _DEAF_SEC:
-            print(f"[listener] {int((_time.time() - _LAST_EVENT['at']) / 60)}分間なにも受信していない"
-                  "＝接続死とみなして再起動する", flush=True)
-            os._exit(1)
+            _restart(f"{int((_time.time() - _LAST_EVENT['at']) / 60)}分間なにも受信していない（接続死）")
 
 
 def _accept_event(ev: dict) -> bool:
@@ -208,6 +245,7 @@ def main():
         h = logging.StreamHandler(sys.stdout)
         h.setFormatter(logging.Formatter("[socket-mode] %(levelname)s %(message)s"))
         sm_log.addHandler(h)
+        sm_log.addHandler(_SessionCounter())
     _settle_after_boot()
 
     client = SocketModeClient(
